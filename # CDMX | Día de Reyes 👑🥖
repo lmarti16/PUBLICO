@@ -1,0 +1,746 @@
+# ============================================================
+# CDMX | Día de Reyes 👑🥖
+# % población a ~5 min caminando de una panadería (DENUE)
+# + límites y nombres de alcaldías
+# + theme_stata + crédito en caption
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(sf)
+  library(data.table)
+  library(ggplot2)
+  library(ggthemes)
+  library(stringi)
+})
+
+# ------------------------------------------------------------
+# 0) PARÁMETROS
+# ------------------------------------------------------------
+path_mza_shp   <- "D:/Descargas/poligono_manzanas_cdmx (1)/poligono_manzanas_cdmx.shp"
+path_cpv_csv   <- "D:/Descargas/ageb_mza_urbana_09_cpv2020_csv (1)/ageb_mza_urbana_09_cpv2020/conjunto_de_datos/conjunto_de_datos_ageb_urbana_09_cpv2020.csv"
+path_denue_csv <- "E:/DENUE/denue_09_csv/conjunto_de_datos/denue_inegi_09_.csv"
+
+# Alcaldías (tu shapefile)
+path_alcal_shp <- "E:/mapsJudicial25/09/MUNICIPIO.shp"
+
+out_gpkg <- "E:/DENUE/MAPAS_INEGI/manzanas_cdmx_con_cpv2020.gpkg"
+out_png  <- "E:/DENUE/rosca_panaderias_5min_cdmx_con_alcaldias.png"
+
+minutes        <- 5
+walk_speed_kmh <- 4.8
+buffer_m       <- round((walk_speed_kmh * 1000 / 60) * minutes)  # ~400m
+
+epsg_m <- 32614  # UTM 14N (CDMX)
+
+# Estilo
+col_cov   <- "#f2c14e"  # dorado rosca
+col_nocov <- "#eeeeee"
+col_pts   <- "#3b2f2f"
+col_alc   <- "#111111"
+
+# Crédito
+autor_name   <- "Luis Martínez"
+autor_tw     <- "@Luis_MartinezRz"
+autor_credit <- sprintf("Hecho por %s (%s)", autor_name, autor_tw)
+
+na_vec <- c("", "NA", "N/A", "-", "–", "*")
+
+# ------------------------------------------------------------
+# 1) HELPERS
+# ------------------------------------------------------------
+pad_ageb4 <- function(x) {
+  y <- toupper(trimws(as.character(x)))
+  y[is.na(y)] <- ""
+  n <- nchar(y)
+  ifelse(n >= 4, y, paste0(strrep("0", 4 - n), y))
+}
+
+norm_name <- function(x) {
+  # quita acentos + colapsa espacios + UPPER
+  y <- stri_trans_general(as.character(x), "Latin-ASCII")
+  y <- toupper(trimws(gsub("\\s+", " ", y)))
+  y
+}
+
+msg <- function(...) cat(sprintf(...), "\n")
+
+# ------------------------------------------------------------
+# 2) LEE MANZANAS (SHP)
+# ------------------------------------------------------------
+if (!file.exists(path_mza_shp)) stop("No encuentro SHP manzanas: ", path_mza_shp)
+msg("Leyendo SHP manzanas...")
+mza_sf <- st_read(path_mza_shp, options = "ENCODING=LATIN1", quiet = TRUE)
+
+# ------------------------------------------------------------
+# 3) LEE CPV 2020 (CSV)
+# ------------------------------------------------------------
+if (!file.exists(path_cpv_csv)) stop("No encuentro CPV CSV: ", path_cpv_csv)
+msg("Leyendo CPV2020...")
+cpv <- fread(path_cpv_csv, encoding = "UTF-8", na.strings = na_vec, showProgress = TRUE)
+
+if ("NOM_LOC" %in% names(cpv)) {
+  cpv[, NOM_LOC := trimws(gsub("[\u00A0]", " ", NOM_LOC))]
+  cpv <- cpv[!grepl("total", NOM_LOC, ignore.case = TRUE)]
+}
+
+for (col in c("ENTIDAD","MUN","LOC","MZA")) if (col %in% names(cpv)) cpv[, (col) := as.integer(get(col))]
+if ("AGEB" %in% names(cpv)) cpv[, AGEB := as.character(AGEB)]
+if (!"MZA" %in% names(cpv)) stop("CPV no trae columna MZA.")
+
+cpv_mza <- cpv[MZA > 0]
+
+cpv_mza[, CVE_ENT  := sprintf("%02d", ENTIDAD)]
+cpv_mza[, CVE_MUN  := sprintf("%03d", MUN)]
+cpv_mza[, CVE_LOC  := sprintf("%04d", LOC)]
+cpv_mza[, CVE_MZA  := sprintf("%03d", MZA)]
+cpv_mza[, CVE_AGEB := pad_ageb4(AGEB)]
+
+# ------------------------------------------------------------
+# 4) JOIN MANZANAS ⟂ CPV
+# ------------------------------------------------------------
+msg("Join SHP ⟂ CPV...")
+mza_dt <- as.data.table(st_drop_geometry(mza_sf))
+geom   <- st_geometry(mza_sf)
+
+need_keys <- c("CVE_ENT","CVE_MUN","CVE_LOC","CVE_AGEB","CVE_MZA")
+miss <- setdiff(need_keys, names(mza_dt))
+if (length(miss)) stop("Al SHP le faltan llaves: ", paste(miss, collapse=", "))
+
+setkeyv(mza_dt, need_keys)
+setkeyv(cpv_mza, need_keys)
+
+mza_join <- cpv_mza[mza_dt]
+mza_join_sf <- st_sf(mza_join, geometry = geom, crs = st_crs(mza_sf))
+
+if (!"POBTOT" %in% names(mza_join_sf)) stop("No encuentro POBTOT en CPV unido.")
+mza_join_sf$POBTOT <- suppressWarnings(as.numeric(mza_join_sf$POBTOT))
+mza_join_sf$POBTOT[is.na(mza_join_sf$POBTOT)] <- 0
+
+# Export GPKG del join base
+dir.create(dirname(out_gpkg), showWarnings = FALSE, recursive = TRUE)
+st_write(mza_join_sf, out_gpkg, delete_dsn = TRUE, quiet = TRUE)
+
+# ------------------------------------------------------------
+# 5) LEE DENUE + FILTRA PANADERÍAS
+# ------------------------------------------------------------
+if (!file.exists(path_denue_csv)) stop("No encuentro DENUE CSV: ", path_denue_csv)
+msg("Leyendo DENUE...")
+
+hdr <- fread(path_denue_csv, encoding = "Latin-1", na.strings = na_vec, nrows = 0)
+if (!all(c("latitud","longitud") %in% names(hdr))) stop("DENUE no trae latitud/longitud.")
+
+desired <- c("nom_estab","codigo_act","nombre_act","cve_ent","cve_mun","municipio","latitud","longitud")
+keep <- intersect(desired, names(hdr))
+
+denue <- fread(path_denue_csv, encoding = "Latin-1", na.strings = na_vec, select = keep, showProgress = TRUE)
+
+if ("cve_ent" %in% names(denue)) denue[, cve_ent := as.integer(cve_ent)]
+denue <- denue[is.na(cve_ent) | cve_ent == 9]
+
+denue[, `:=`(
+  latitud  = suppressWarnings(as.numeric(latitud)),
+  longitud = suppressWarnings(as.numeric(longitud))
+)]
+denue <- denue[is.finite(latitud) & is.finite(longitud)]
+
+if (!"codigo_act" %in% names(denue)) denue[, codigo_act := NA_character_]
+if (!"nombre_act" %in% names(denue)) denue[, nombre_act := NA_character_]
+if (!"nom_estab"  %in% names(denue)) denue[, nom_estab  := NA_character_]
+
+denue[, `:=`(
+  codigo_act = trimws(as.character(codigo_act)),
+  nombre_act = toupper(as.character(nombre_act)),
+  nom_estab  = toupper(as.character(nom_estab))
+)]
+
+is_pan_strict <- denue$codigo_act %in% c("311811","311812")
+is_pan_text   <- grepl("PANADER|PANIFIC", denue$nombre_act) | grepl("PANADER|PANIFIC", denue$nom_estab)
+
+denue_pan <- denue[is_pan_strict | is_pan_text]
+msg("Panaderías detectadas: %s", format(nrow(denue_pan), big.mark=","))
+
+pan_sf <- st_as_sf(denue_pan, coords = c("longitud","latitud"), crs = 4326, remove = FALSE)
+
+# ------------------------------------------------------------
+# 6) COBERTURA 5 MIN
+# ------------------------------------------------------------
+msg("Calculando cobertura ~%dm (≈ %d min)...", buffer_m, minutes)
+
+sf_use_s2(FALSE)
+
+mza_join_sf <- st_make_valid(mza_join_sf)
+mza_m <- st_transform(mza_join_sf, epsg_m)
+pan_m <- st_transform(pan_sf, epsg_m)
+
+inside <- lengths(st_intersects(mza_m, pan_m)) > 0
+mza_pts <- st_point_on_surface(mza_m)
+near   <- lengths(st_is_within_distance(mza_pts, pan_m, dist = buffer_m)) > 0
+
+mza_m$CUBIERTA_5MIN <- inside | near
+
+total_pop   <- sum(mza_m$POBTOT, na.rm = TRUE)
+covered_pop <- sum(mza_m$POBTOT[mza_m$CUBIERTA_5MIN], na.rm = TRUE)
+pct_cdmx    <- if (total_pop == 0) NA_real_ else 100 * covered_pop / total_pop
+
+msg("Cobertura CDMX: %.2f%%", pct_cdmx)
+
+# ------------------------------------------------------------
+# 7) ALCALDÍAS: LÍMITES + NOMBRES + (opcional) TABLA by_alc
+# ------------------------------------------------------------
+if (!file.exists(path_alcal_shp)) stop("No encuentro SHP alcaldías: ", path_alcal_shp)
+msg("Leyendo SHP alcaldías...")
+alcal_sf <- st_read(path_alcal_shp, quiet = TRUE) |> st_make_valid()
+
+# Asegura que el campo nombre exista
+if (!("NOMBRE" %in% names(alcal_sf))) stop("El SHP alcaldías no trae campo NOMBRE.")
+
+# Pasa alcaldías a CRS métrico (mismo que mza_m)
+alcal_m <- st_transform(alcal_sf, st_crs(mza_m))
+
+# Nombre normalizado para joins
+alcal_m$NOMBRE_NORM <- norm_name(alcal_m$NOMBRE)
+
+# A cada manzana le asigna alcaldía por intersección (rápido si va en UTM y geometría válida)
+msg("Asignando alcaldía a cada manzana (st_intersects)...")
+ix <- st_intersects(mza_m, alcal_m)
+mza_m$ALC_NOMBRE <- NA_character_
+hit <- lengths(ix) > 0
+# si alguna cae en más de una (raro), toma la primera
+mza_m$ALC_NOMBRE[hit] <- alcal_m$NOMBRE[ sapply(ix[hit], `[[`, 1) ]
+
+# Tabla por alcaldía (como la que ya tienes)
+by_alc <- as.data.table(st_drop_geometry(mza_m))[
+  , .(
+    pob_total = sum(POBTOT, na.rm = TRUE),
+    pob_5min  = sum(POBTOT[CUBIERTA_5MIN], na.rm = TRUE)
+  ),
+  by = .(NOM_MUN = ALC_NOMBRE)
+][
+  , pct_5min := fifelse(pob_total > 0, 100 * pob_5min / pob_total, NA_real_)
+][order(-pct_5min)]
+
+print(by_alc)
+
+# Labels en centroides “seguros”
+alcal_lab <- st_point_on_surface(alcal_m)
+alcal_lab$lab <- stri_trans_general(alcal_lab$NOMBRE, "Any-Latin; Latin-ASCII") # por si tu fuente no soporta tildes
+
+# ============================================================
+# CDMX | Día de Reyes 👑🥖
+# % población a ~5 min caminando de una panadería (DENUE)
+# + límites y nombres de alcaldías
+# + theme_stata + crédito en caption
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(sf)
+  library(data.table)
+  library(ggplot2)
+  library(ggthemes)
+  library(stringi)
+})
+
+# ------------------------------------------------------------
+# 0) PARÁMETROS
+# ------------------------------------------------------------
+path_mza_shp   <- "D:/Descargas/poligono_manzanas_cdmx (1)/poligono_manzanas_cdmx.shp"
+path_cpv_csv   <- "D:/Descargas/ageb_mza_urbana_09_cpv2020_csv (1)/ageb_mza_urbana_09_cpv2020/conjunto_de_datos/conjunto_de_datos_ageb_urbana_09_cpv2020.csv"
+path_denue_csv <- "E:/DENUE/denue_09_csv/conjunto_de_datos/denue_inegi_09_.csv"
+
+# Alcaldías (tu shapefile)
+path_alcal_shp <- "E:/mapsJudicial25/09/MUNICIPIO.shp"
+
+out_gpkg <- "E:/DENUE/MAPAS_INEGI/manzanas_cdmx_con_cpv2020.gpkg"
+out_png  <- "E:/DENUE/rosca_panaderias_5min_cdmx_con_alcaldias.png"
+
+minutes        <- 5
+walk_speed_kmh <- 4.8
+buffer_m       <- round((walk_speed_kmh * 1000 / 60) * minutes)  # ~400m
+
+epsg_m <- 32614  # UTM 14N (CDMX)
+
+# Estilo
+col_cov   <- "#f2c14e"  # dorado rosca
+col_nocov <- "#eeeeee"
+col_pts   <- "#3b2f2f"
+col_alc   <- "#111111"
+
+# Crédito
+autor_name   <- "Luis Martínez"
+autor_tw     <- "@Luis_MartinezRz"
+autor_credit <- sprintf("Hecho por %s (%s)", autor_name, autor_tw)
+
+na_vec <- c("", "NA", "N/A", "-", "–", "*")
+
+# ------------------------------------------------------------
+# 1) HELPERS
+# ------------------------------------------------------------
+pad_ageb4 <- function(x) {
+  y <- toupper(trimws(as.character(x)))
+  y[is.na(y)] <- ""
+  n <- nchar(y)
+  ifelse(n >= 4, y, paste0(strrep("0", 4 - n), y))
+}
+
+norm_name <- function(x) {
+  # quita acentos + colapsa espacios + UPPER
+  y <- stri_trans_general(as.character(x), "Latin-ASCII")
+  y <- toupper(trimws(gsub("\\s+", " ", y)))
+  y
+}
+
+msg <- function(...) cat(sprintf(...), "\n")
+
+# ------------------------------------------------------------
+# 2) LEE MANZANAS (SHP)
+# ------------------------------------------------------------
+if (!file.exists(path_mza_shp)) stop("No encuentro SHP manzanas: ", path_mza_shp)
+msg("Leyendo SHP manzanas...")
+mza_sf <- st_read(path_mza_shp, options = "ENCODING=LATIN1", quiet = TRUE)
+
+# ------------------------------------------------------------
+# 3) LEE CPV 2020 (CSV)
+# ------------------------------------------------------------
+if (!file.exists(path_cpv_csv)) stop("No encuentro CPV CSV: ", path_cpv_csv)
+msg("Leyendo CPV2020...")
+cpv <- fread(path_cpv_csv, encoding = "UTF-8", na.strings = na_vec, showProgress = TRUE)
+
+if ("NOM_LOC" %in% names(cpv)) {
+  cpv[, NOM_LOC := trimws(gsub("[\u00A0]", " ", NOM_LOC))]
+  cpv <- cpv[!grepl("total", NOM_LOC, ignore.case = TRUE)]
+}
+
+for (col in c("ENTIDAD","MUN","LOC","MZA")) if (col %in% names(cpv)) cpv[, (col) := as.integer(get(col))]
+if ("AGEB" %in% names(cpv)) cpv[, AGEB := as.character(AGEB)]
+if (!"MZA" %in% names(cpv)) stop("CPV no trae columna MZA.")
+
+cpv_mza <- cpv[MZA > 0]
+
+cpv_mza[, CVE_ENT  := sprintf("%02d", ENTIDAD)]
+cpv_mza[, CVE_MUN  := sprintf("%03d", MUN)]
+cpv_mza[, CVE_LOC  := sprintf("%04d", LOC)]
+cpv_mza[, CVE_MZA  := sprintf("%03d", MZA)]
+cpv_mza[, CVE_AGEB := pad_ageb4(AGEB)]
+
+# ------------------------------------------------------------
+# 4) JOIN MANZANAS ⟂ CPV
+# ------------------------------------------------------------
+msg("Join SHP ⟂ CPV...")
+mza_dt <- as.data.table(st_drop_geometry(mza_sf))
+geom   <- st_geometry(mza_sf)
+
+need_keys <- c("CVE_ENT","CVE_MUN","CVE_LOC","CVE_AGEB","CVE_MZA")
+miss <- setdiff(need_keys, names(mza_dt))
+if (length(miss)) stop("Al SHP le faltan llaves: ", paste(miss, collapse=", "))
+
+setkeyv(mza_dt, need_keys)
+setkeyv(cpv_mza, need_keys)
+
+mza_join <- cpv_mza[mza_dt]
+mza_join_sf <- st_sf(mza_join, geometry = geom, crs = st_crs(mza_sf))
+
+if (!"POBTOT" %in% names(mza_join_sf)) stop("No encuentro POBTOT en CPV unido.")
+mza_join_sf$POBTOT <- suppressWarnings(as.numeric(mza_join_sf$POBTOT))
+mza_join_sf$POBTOT[is.na(mza_join_sf$POBTOT)] <- 0
+
+# Export GPKG del join base
+dir.create(dirname(out_gpkg), showWarnings = FALSE, recursive = TRUE)
+st_write(mza_join_sf, out_gpkg, delete_dsn = TRUE, quiet = TRUE)
+
+# ------------------------------------------------------------
+# 5) LEE DENUE + FILTRA PANADERÍAS
+# ------------------------------------------------------------
+if (!file.exists(path_denue_csv)) stop("No encuentro DENUE CSV: ", path_denue_csv)
+msg("Leyendo DENUE...")
+
+hdr <- fread(path_denue_csv, encoding = "Latin-1", na.strings = na_vec, nrows = 0)
+if (!all(c("latitud","longitud") %in% names(hdr))) stop("DENUE no trae latitud/longitud.")
+
+desired <- c("nom_estab","codigo_act","nombre_act","cve_ent","cve_mun","municipio","latitud","longitud")
+keep <- intersect(desired, names(hdr))
+
+denue <- fread(path_denue_csv, encoding = "Latin-1", na.strings = na_vec, select = keep, showProgress = TRUE)
+
+if ("cve_ent" %in% names(denue)) denue[, cve_ent := as.integer(cve_ent)]
+denue <- denue[is.na(cve_ent) | cve_ent == 9]
+
+denue[, `:=`(
+  latitud  = suppressWarnings(as.numeric(latitud)),
+  longitud = suppressWarnings(as.numeric(longitud))
+)]
+denue <- denue[is.finite(latitud) & is.finite(longitud)]
+
+if (!"codigo_act" %in% names(denue)) denue[, codigo_act := NA_character_]
+if (!"nombre_act" %in% names(denue)) denue[, nombre_act := NA_character_]
+if (!"nom_estab"  %in% names(denue)) denue[, nom_estab  := NA_character_]
+
+denue[, `:=`(
+  codigo_act = trimws(as.character(codigo_act)),
+  nombre_act = toupper(as.character(nombre_act)),
+  nom_estab  = toupper(as.character(nom_estab))
+)]
+
+is_pan_strict <- denue$codigo_act %in% c("311811","311812")
+is_pan_text   <- grepl("PANADER|PANIFIC", denue$nombre_act) | grepl("PANADER|PANIFIC", denue$nom_estab)
+
+denue_pan <- denue[is_pan_strict | is_pan_text]
+msg("Panaderías detectadas: %s", format(nrow(denue_pan), big.mark=","))
+
+pan_sf <- st_as_sf(denue_pan, coords = c("longitud","latitud"), crs = 4326, remove = FALSE)
+
+# ------------------------------------------------------------
+# 6) COBERTURA 5 MIN
+# ------------------------------------------------------------
+msg("Calculando cobertura ~%dm (≈ %d min)...", buffer_m, minutes)
+
+sf_use_s2(FALSE)
+
+mza_join_sf <- st_make_valid(mza_join_sf)
+mza_m <- st_transform(mza_join_sf, epsg_m)
+pan_m <- st_transform(pan_sf, epsg_m)
+
+inside <- lengths(st_intersects(mza_m, pan_m)) > 0
+mza_pts <- st_point_on_surface(mza_m)
+near   <- lengths(st_is_within_distance(mza_pts, pan_m, dist = buffer_m)) > 0
+
+mza_m$CUBIERTA_5MIN <- inside | near
+
+total_pop   <- sum(mza_m$POBTOT, na.rm = TRUE)
+covered_pop <- sum(mza_m$POBTOT[mza_m$CUBIERTA_5MIN], na.rm = TRUE)
+pct_cdmx    <- if (total_pop == 0) NA_real_ else 100 * covered_pop / total_pop
+
+msg("Cobertura CDMX: %.2f%%", pct_cdmx)
+
+# ------------------------------------------------------------
+# 7) ALCALDÍAS: LÍMITES + NOMBRES + (opcional) TABLA by_alc
+# ------------------------------------------------------------
+if (!file.exists(path_alcal_shp)) stop("No encuentro SHP alcaldías: ", path_alcal_shp)
+msg("Leyendo SHP alcaldías...")
+alcal_sf <- st_read(path_alcal_shp, quiet = TRUE) |> st_make_valid()
+
+# Asegura que el campo nombre exista
+if (!("NOMBRE" %in% names(alcal_sf))) stop("El SHP alcaldías no trae campo NOMBRE.")
+
+# Pasa alcaldías a CRS métrico (mismo que mza_m)
+alcal_m <- st_transform(alcal_sf, st_crs(mza_m))
+
+# Nombre normalizado para joins
+alcal_m$NOMBRE_NORM <- norm_name(alcal_m$NOMBRE)
+
+# A cada manzana le asigna alcaldía por intersección (rápido si va en UTM y geometría válida)
+msg("Asignando alcaldía a cada manzana (st_intersects)...")
+ix <- st_intersects(mza_m, alcal_m)
+mza_m$ALC_NOMBRE <- NA_character_
+hit <- lengths(ix) > 0
+# si alguna cae en más de una (raro), toma la primera
+mza_m$ALC_NOMBRE[hit] <- alcal_m$NOMBRE[ sapply(ix[hit], `[[`, 1) ]
+
+# Tabla por alcaldía (como la que ya tienes)
+by_alc <- as.data.table(st_drop_geometry(mza_m))[
+  , .(
+    pob_total = sum(POBTOT, na.rm = TRUE),
+    pob_5min  = sum(POBTOT[CUBIERTA_5MIN], na.rm = TRUE)
+  ),
+  by = .(NOM_MUN = ALC_NOMBRE)
+][
+  , pct_5min := fifelse(pob_total > 0, 100 * pob_5min / pob_total, NA_real_)
+][order(-pct_5min)]
+
+print(by_alc)
+
+# Labels en centroides “seguros”
+alcal_lab <- st_point_on_surface(alcal_m)
+alcal_lab$lab <- stri_trans_general(alcal_lab$NOMBRE, "Any-Latin; Latin-ASCII") # por si tu fuente no soporta tildes
+
+# ------------------------------------------------------------
+# 8) PNG PARA REDES (MAPA + RANKING) — BONITO / LLAMATIVO / CLARO
+#   ✅ bg_card = "#DADDE2" usado como “blanco” de tarjetas y borde
+#   ✅ Mejor contraste: manzanas SIN panadería más visibles
+#   ✅ KPI con barra de progreso (sin repetir % en texto)
+#   ✅ Ranking con orden + wrap + etiquetas mejor colocadas
+#   ✅ Layout más “card UI” (espaciado consistente)
+# ------------------------------------------------------------
+suppressPackageStartupMessages({
+  library(sf)
+  library(data.table)
+  library(ggplot2)
+  library(ggthemes)
+  library(patchwork)
+  library(scales)
+  library(stringi)
+})
+
+msg("Armando imagen final (bonita para redes)...")
+
+# -----------------------------
+# 8.0) Paleta (cambia aquí si quieres)
+# -----------------------------
+bg_page  <- "#D5E4EB"
+
+# 👇 lo que pediste:
+bg_card  <- "#DADDE2"  # “blanco” de tarjetas + bordes de tarjetas
+bd_card  <- bg_card    # borde = bg_card (consistente)
+
+# Extra: micro-contraste para separar elementos SIN traicionar tu instrucción
+ink_soft <- alpha("#111111", 0.10)  # “sombra” muy leve (no es borde principal)
+
+# Mapa
+col_yes  <- "#E69F00"            # ámbar elegante
+col_no   <- "#C7CED7"            # manzanas SIN cobertura (más notorio que bg_card)
+col_brd  <- "#111111"
+
+# Puntos panaderías
+pt_fill  <- "#2B1D1A"            # café pan
+pt_halo  <- "white"
+
+# Ranking
+col_top  <- "#C77C02"            # top3 más oscuro
+col_mid  <- "#E69F00"            # resto
+col_bot  <- "#8EA2AD"            # bottom3 azul gris
+
+# Texto / grillas
+col_text  <- "#1F2937"
+col_muted <- "#6B7280"
+col_grid  <- alpha("#111111", 0.07)
+
+dpi_out <- 450
+
+# -----------------------------
+# Helpers visuales (tarjeta)
+# -----------------------------
+card_theme <- function(m = margin(10, 10, 10, 10)) {
+  theme(
+    plot.background  = element_rect(fill = bg_card, color = bd_card, linewidth = 1.15),
+    panel.background = element_rect(fill = bg_card, color = NA),
+    plot.margin      = m
+  )
+}
+
+# wrap para alcaldías largas
+wrap_y <- function(x, width = 16) {
+  sapply(x, function(s) paste(strwrap(s, width = width), collapse = "\n"))
+}
+
+# -----------------------------
+# 8.1) Preparación ranking
+# -----------------------------
+by_alc2 <- copy(as.data.table(by_alc))
+by_alc2 <- by_alc2[!is.na(NOM_MUN) & pob_total > 0]
+
+by_alc2[, pct_5min := round(as.numeric(pct_5min), 1)]
+by_alc2[, pct_lbl  := sprintf("%.1f%%", pct_5min)]
+
+by_alc2[, ALC_RAW  := stri_trans_general(NOM_MUN, "Latin-ASCII")]
+by_alc2[, ALC      := toupper(ALC_RAW)]
+
+setorder(by_alc2, -pct_5min)
+by_alc2[, rank  := .I]
+by_alc2[, grupo := fifelse(rank <= 3, "TOP",
+                   fifelse(rank > .N - 3, "BOTTOM", "RESTO"))]
+
+# factor para que el TOP quede arriba
+by_alc2[, ALC_F := factor(ALC, levels = rev(ALC))]
+
+# -----------------------------
+# 8.2) Recorte CDMX (mapa GRANDE)
+# -----------------------------
+alc_outline <- st_make_valid(st_union(alcal_m))
+bb <- st_bbox(alc_outline)
+
+# simplifica manzanas (ligero)
+mza_plot_m <- st_simplify(mza_m, dTolerance = 12, preserveTopology = TRUE)
+# ============================================================
+# 8.3–8.7) CARDS PRO: bordes visibles + tamaños consistentes
+# ============================================================
+
+# Card style (bg_card = borde; fill = blanco “real”)
+card_fill   <- "white"
+card_border <- bg_card
+card_lw     <- 1.25
+
+card_theme <- function(m = margin(10, 10, 10, 10)) {
+  theme(
+    plot.background  = element_rect(fill = card_fill, color = card_border, linewidth = card_lw),
+    panel.background = element_rect(fill = card_fill, color = NA),
+    plot.margin      = m
+  )
+}
+
+# ------------------------------------------------------------
+# 8.3) MAPA (card full)
+# ------------------------------------------------------------
+p_map <- ggplot() +
+  geom_sf(data = mza_plot_m, aes(fill = CUBIERTA_5MIN), color = NA) +
+  geom_sf(data = alcal_m, fill = NA, color = alpha(col_brd, 0.45), linewidth = 0.25) +
+  geom_sf(data = alc_outline, fill = NA, color = "white", linewidth = 1.20) +
+  geom_sf(data = alc_outline, fill = NA, color = alpha(col_brd, 0.60), linewidth = 0.55) +
+  geom_sf(data = pan_m, shape = 21, fill = pt_halo, color = NA,
+          size = 0.22, alpha = 0.15) +
+  geom_sf(data = pan_m, shape = 21, fill = pt_fill, color = pt_halo,
+          stroke = 0.22, size = 0.60, alpha = 0.60) +
+  scale_fill_manual(values = c(`TRUE` = col_yes, `FALSE` = col_no), guide = "none") +
+  coord_sf(
+    xlim = c(bb["xmin"], bb["xmax"]),
+    ylim = c(bb["ymin"], bb["ymax"]),
+    expand = FALSE,
+    datum = NA
+  ) +
+  theme_void(base_size = 12) +
+  card_theme(margin(12, 12, 10, 12))
+
+# ------------------------------------------------------------
+# 8.4) “CÓMO LEER” (card full, MISMO ANCHO que mapa)
+#   Clave: expand = 0 para que el rect llene TODO el panel
+# ------------------------------------------------------------
+p_guide <- ggplot() +
+  scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  annotate("text", x = 0.03, y = 0.84, hjust = 0,
+           label = "Cómo leer", size = 4.2, color = col_text, fontface = "bold") +
+
+  annotate("rect", xmin = 0.03, xmax = 0.06, ymin = 0.52, ymax = 0.72,
+           fill = col_yes, color = NA) +
+  annotate("text", x = 0.075, y = 0.62, hjust = 0,
+           label = "Con panadería a ~5 min", size = 4.0, color = col_text, fontface = "bold") +
+
+  annotate("rect", xmin = 0.03, xmax = 0.06, ymin = 0.20, ymax = 0.40,
+           fill = col_no, color = NA) +
+  annotate("text", x = 0.075, y = 0.30, hjust = 0,
+           label = "Sin panadería a ~5 min", size = 4.0, color = col_text, fontface = "bold") +
+
+  annotate("point", x = 0.62, y = 0.62, shape = 21, size = 4,
+           fill = pt_fill, color = pt_halo, stroke = 0.45, alpha = 0.85) +
+  annotate("text", x = 0.655, y = 0.62, hjust = 0,
+           label = "Panaderías (puntos)", size = 4.0, color = col_text, fontface = "bold") +
+
+  annotate("text", x = 0.62, y = 0.28, hjust = 0,
+           label = sprintf("A ~%dm (≈%d min caminando) • distancia aprox.", buffer_m, minutes),
+           size = 3.7, color = col_muted) +
+  theme_void() +
+  card_theme(margin(10, 12, 12, 12))
+
+left_col <- p_map / p_guide + plot_layout(heights = c(0.82, 0.18))
+
+# ------------------------------------------------------------
+# 8.5) KPI (card full, MISMO ANCHO que ranking)
+#   Clave: expand = 0 (si no, se “encoge” la card)
+# ------------------------------------------------------------
+total_pop   <- sum(mza_m$POBTOT, na.rm = TRUE)
+covered_pop <- sum(mza_m$POBTOT[mza_m$CUBIERTA_5MIN], na.rm = TRUE)
+
+total_mill  <- total_pop / 1e6
+cover_mill  <- covered_pop / 1e6
+
+cover_lbl <- paste0(number(cover_mill, accuracy = 0.1), " millones")
+total_lbl <- paste0(number(total_mill, accuracy = 0.1), " millones")
+
+# --- Antes de p_kpi (para que no se pase del ancho)
+bar_x0 <- 0.06
+bar_x1 <- 0.94
+bar_fill_x1 <- bar_x0 + (bar_x1 - bar_x0) * (pct_cdmx / 100)
+bar_fill_x1 <- max(bar_x0, min(bar_fill_x1, bar_x1))  # clamp
+
+# -----------------------------
+# 8.5) KPI (solo cambia p_kpi)
+# -----------------------------
+p_kpi <- ggplot() +
+  scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+
+  annotate("text", x = 0.06, y = 0.84, hjust = 0,
+           label = "CDMX total", size = 4.2, color = col_muted, fontface = "bold") +
+
+  annotate("text", x = 0.06, y = 0.60, hjust = 0,
+           label = cover_lbl, size = 9.8, color = col_text, fontface = "bold") +
+
+  annotate("text", x = 0.06, y = 0.38, hjust = 0,
+           label = "de capitalinos con panadería cerca\n(~5 min caminando)", size = 4.0, color = col_text) +
+
+  # ✅ Barra tipo “progress line” (más limpia, NO tapa texto)
+  # Fondo
+  annotate("segment",
+           x = bar_x0, xend = bar_x1, y = 0.18, yend = 0.18,
+           linewidth = 3.8, lineend = "round",
+           color = alpha("#111111", 0.10)) +
+  # Progreso
+  annotate("segment",
+           x = bar_x0, xend = bar_fill_x1, y = 0.18, yend = 0.18,
+           linewidth = 3.8, lineend = "round",
+           color = col_yes) +
+
+  annotate("text", x = 0.06, y = 0.08, hjust = 0,
+           label = paste0("Total CDMX: ~", total_lbl), size = 3.6, color = col_muted) +
+
+  theme_void() +
+  theme(
+    plot.background  = element_rect(fill = card_fill, color = card_border, linewidth = card_lw),
+    panel.background = element_rect(fill = card_fill, color = NA),
+    plot.margin      = margin(12, 12, 10, 12)
+  )
+# ------------------------------------------------------------
+# 8.6) RANKING (card full + padding igual que KPI)
+# ------------------------------------------------------------
+p_tbl <- ggplot(by_alc2, aes(x = pct_5min, y = reorder(ALC, pct_5min))) +
+  geom_col(aes(fill = grupo), width = 0.62, alpha = 0.96) +
+  scale_fill_manual(values = c(TOP = col_top, RESTO = col_mid, BOTTOM = col_bot), guide = "none") +
+  geom_text(aes(label = pct_lbl), hjust = -0.12, size = 3.2, fontface = "bold", color = col_text) +
+  scale_x_continuous(
+    limits = c(0, 100),
+    breaks = c(0, 25, 50, 75, 100),
+    labels = function(x) paste0(x, "%"),
+    expand = expansion(mult = c(0.02, 0.18))
+  ) +
+  scale_y_discrete(labels = function(x) wrap_y(x, width = 16)) +
+  labs(
+    title = "Alcaldías: % con panadería a ~5 min",
+    subtitle = "Top 3 (ámbar oscuro) • Bottom 3 (azul gris)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = col_grid, linewidth = 0.8),
+    plot.title = element_text(face = "bold", size = 13, color = col_text, margin = margin(b = 2)),
+    plot.subtitle = element_text(size = 10, color = col_muted, margin = margin(b = 10)),
+    axis.text.y = element_text(
+      angle = 0, hjust = 1, vjust = 0.5,
+      size = 9.8, face = "bold", color = col_text,
+      margin = margin(r = 8), lineheight = 0.95
+    ),
+    axis.text.x = element_text(size = 9, color = col_muted)
+  ) +
+  coord_cartesian(clip = "off") +
+  card_theme(margin(10, 12, 12, 12))
+
+# ✅ Ahora KPI y Ranking quedan exactamente del mismo ancho y “peso visual”
+right_col <- p_kpi / p_tbl + plot_layout(heights = c(0.22, 0.78))
+
+# ------------------------------------------------------------
+# 8.7) Título/Subtítulo/Caption (página)
+# ------------------------------------------------------------
+titulo <- sprintf("👑🥖 %.2f%% de la CDMX tiene rosca a 5 min caminando", pct_cdmx)
+subt   <- sprintf("Por alcaldía: %% de población a ≤%dm (≈%d min) de una panadería.", buffer_m, minutes)
+cap <- sprintf(
+  "Hecho por %s (%s) • Fuente: INEGI-DENUE & Censo 2020 • %s",
+  autor_name, autor_tw, format(Sys.Date(), "%d-%m-%Y")
+)
+
+final_plot <- (left_col | right_col) +
+  plot_layout(widths = c(3.10, 1.60)) +
+  plot_annotation(
+    title = titulo,
+    subtitle = subt,
+    caption = cap,
+    theme = theme(
+      plot.background = element_rect(fill = bg_page, color = alpha("#111111", 0.85), linewidth = 1.4),
+      plot.title      = element_text(face = "bold", size = 28, hjust = 0.5, color = col_text),
+      plot.subtitle   = element_text(size = 12, hjust = 0.5, color = col_muted),
+      plot.caption    = element_text(size = 9, color = col_muted),
+      plot.margin     = margin(14, 16, 14, 16)
+    )
+  )
+
+dir.create(dirname(out_png), showWarnings = FALSE, recursive = TRUE)
+ggsave(out_png, plot = final_plot, width = 16, height = 9, dpi = dpi_out, bg = bg_page)
+msg(paste0("✅ Listo: ", out_png))
